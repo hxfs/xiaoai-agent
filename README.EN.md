@@ -2,10 +2,10 @@
 
 > **中文文档：[README.md](README.md)**
 
-![](https://forthebadge.com/images/badges/built-with-love.svg)
-![](https://forthebadge.com/images/badges/made-with-rust.svg)
-![](https://forthebadge.com/images/badges/powered-by-electricity.svg)
-![](https://forthebadge.com/images/badges/makes-people-smile.svg)
+![](https://cdn.jsdelivr.net/gh/andrewsbarbaro/for-the-badge@master/public/badges/built-with-love.svg)
+![](https://cdn.jsdelivr.net/gh/andrewsbarbaro/for-the-badge@master/public/badges/made-with-rust.svg)
+![](https://cdn.jsdelivr.net/gh/andrewsbarbaro/for-the-badge@master/public/badges/powered-by-electricity.svg)
+![](https://cdn.jsdelivr.net/gh/andrewsbarbaro/for-the-badge@master/public/badges/makes-people-smile.svg)
 
 An independent voice Agent that runs directly on XiaoAI speakers. With external ASR and LLM service API configuration, the speaker can handle wake word detection, ASR, LLM conversation, tool calls, and TTS replies on device.
 Unlike Open-XiaoAI and [MiGPT](https://github.com/idootop/mi-gpt), XiaoAI Agent does not require a dedicated server for running the Agent, does not compete with the native XiaoAI assistant for microphone input or answers, and does not trigger Xiaomi cloud-side device control.
