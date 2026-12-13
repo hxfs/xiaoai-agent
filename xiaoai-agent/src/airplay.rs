@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context};
 use shairplay::{AudioFormat, AudioHandler, AudioSession, RaopServer};
@@ -27,6 +28,7 @@ impl AirPlayService {
         validate_output_config(&config)?;
 
         let handler = Arc::new(AplayHandler {
+            volumes: Mutex::default(),
             config: Arc::new(config.clone()),
             state: state.clone(),
         });
@@ -81,26 +83,23 @@ async fn run_server_until_shutdown(server: RaopServer) {
 }
 
 struct PlaybackState {
-    volume_gain_bits: AtomicU32,
+    output: Mutex<Option<Output>>,
     duck_gain_bits: AtomicU32,
     ducked: AtomicBool,
-    active_sessions: AtomicUsize,
     interruption_mode: String,
 }
 
 impl PlaybackState {
     fn new(duck_gain: f32, interruption_mode: String) -> Self {
         Self {
-            volume_gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            output: Mutex::default(),
             duck_gain_bits: AtomicU32::new(duck_gain.clamp(0.0, 1.0).to_bits()),
             ducked: AtomicBool::new(false),
-            active_sessions: AtomicUsize::new(0),
             interruption_mode,
         }
     }
 
-    fn gain(&self) -> f32 {
-        let volume = f32::from_bits(self.volume_gain_bits.load(Ordering::Relaxed));
+    fn gain(&self, volume: f32) -> f32 {
         if self.ducked.load(Ordering::Relaxed) {
             let duck = f32::from_bits(self.duck_gain_bits.load(Ordering::Relaxed));
             volume * duck
@@ -109,31 +108,44 @@ impl PlaybackState {
         }
     }
 
-    fn set_volume_db(&self, volume: f32) {
-        self.volume_gain_bits
-            .store(airplay_db_to_gain(volume).to_bits(), Ordering::Relaxed);
-    }
-
     fn set_ducked(&self, ducked: bool) {
         if self.ducked.swap(ducked, Ordering::Relaxed) != ducked {
             debug!(ducked, "AirPlay duck state changed");
         }
     }
 
-    fn session_started(&self) {
-        self.active_sessions.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn session_ended(&self) {
-        self.active_sessions.fetch_sub(1, Ordering::Relaxed);
-    }
-
     fn is_active(&self) -> bool {
-        self.active_sessions.load(Ordering::Relaxed) > 0
+        self.output.lock().unwrap().is_some()
+    }
+
+    fn release(&self, playing: &Arc<AtomicBool>) {
+        let mut output = self.output.lock().unwrap();
+        if output
+            .as_ref()
+            .is_some_and(|o| Arc::ptr_eq(&o.playing, playing))
+        {
+            output.take();
+        }
+    }
+}
+
+struct Output {
+    playing: Arc<AtomicBool>,
+    child: Child,
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.playing.store(false, Ordering::Release);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 struct AplayHandler {
+    // shairplay 0.7 dispatches AP1 SETUP and SET_PARAMETER synchronously
+    // in one Tokio task per RTSP connection. RTP processing runs separately.
+    volumes: Mutex<HashMap<tokio::task::Id, Arc<AtomicU32>>>,
     config: Arc<AirPlayConfig>,
     state: Arc<PlaybackState>,
 }
@@ -148,11 +160,14 @@ impl AudioHandler for AplayHandler {
             "AirPlay audio session init"
         );
 
-        self.state.session_started();
-        let (child, stdin) = spawn_aplay(&self.config, format);
+        let volume = tokio::task::try_id()
+            .and_then(|id| self.volumes.lock().unwrap().get(&id).cloned())
+            .unwrap_or_else(|| Arc::new(AtomicU32::new(1.0f32.to_bits())));
         Box::new(AplaySession {
-            child,
-            stdin,
+            pending: Some((self.config.clone(), format)),
+            playing: Arc::new(AtomicBool::new(false)),
+            volume,
+            stdin: None,
             frames_seen: AtomicU64::new(0),
             channels: u64::from(format.channels.max(1)),
             scratch: Vec::with_capacity(8192),
@@ -161,21 +176,37 @@ impl AudioHandler for AplayHandler {
     }
 
     fn on_volume(&self, volume: f32) {
-        self.state.set_volume_db(volume);
+        let Some(id) = tokio::task::try_id() else {
+            return;
+        };
+        if let Some(gain) = self.volumes.lock().unwrap().get(&id) {
+            gain.store(airplay_db_to_gain(volume).to_bits(), Ordering::Relaxed);
+        }
         debug!(volume, "AirPlay volume changed");
     }
 
     fn on_client_connected(&self, addr: &str) {
+        if let Some(id) = tokio::task::try_id() {
+            self.volumes
+                .lock()
+                .unwrap()
+                .insert(id, Arc::new(AtomicU32::new(1.0f32.to_bits())));
+        }
         info!(addr, "AirPlay client connected");
     }
 
     fn on_client_disconnected(&self, addr: &str) {
+        if let Some(id) = tokio::task::try_id() {
+            self.volumes.lock().unwrap().remove(&id);
+        }
         info!(addr, "AirPlay client disconnected");
     }
 }
 
 struct AplaySession {
-    child: Option<Child>,
+    pending: Option<(Arc<AirPlayConfig>, AudioFormat)>,
+    playing: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
     stdin: Option<ChildStdin>,
     frames_seen: AtomicU64,
     channels: u64,
@@ -185,11 +216,35 @@ struct AplaySession {
 
 impl AudioSession for AplaySession {
     fn audio_process(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        // Each session can claim the output only once. Late packets from a
+        // displaced sender must never take it back.
+        if let Some((config, format)) = self.pending.take() {
+            let mut output = self.state.output.lock().unwrap();
+            let (Some(child), Some(stdin)) = spawn_aplay(&config, format) else {
+                return;
+            };
+            output.take();
+            self.playing.store(true, Ordering::Release);
+            *output = Some(Output {
+                child,
+                playing: self.playing.clone(),
+            });
+            self.stdin = Some(stdin);
+        }
+        if !self.playing.load(Ordering::Acquire) {
+            self.stdin.take();
+            return;
+        }
         let Some(stdin) = self.stdin.as_mut() else {
             return;
         };
 
-        let gain = self.state.gain();
+        let gain = self
+            .state
+            .gain(f32::from_bits(self.volume.load(Ordering::Relaxed)));
         self.scratch.clear();
         self.scratch.reserve(samples.len() * 2);
         for &sample in samples {
@@ -199,8 +254,11 @@ impl AudioSession for AplaySession {
         }
 
         if let Err(err) = stdin.write_all(&self.scratch) {
-            warn!("failed to write AirPlay PCM to aplay: {err}");
+            if self.playing.load(Ordering::Acquire) {
+                warn!("failed to write AirPlay PCM to aplay: {err}");
+            }
             self.stdin.take();
+            self.state.release(&self.playing);
             return;
         }
 
@@ -221,11 +279,7 @@ impl AudioSession for AplaySession {
 impl Drop for AplaySession {
     fn drop(&mut self) {
         self.stdin.take();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.state.session_ended();
+        self.state.release(&self.playing);
         info!("AirPlay audio session ended");
     }
 }
@@ -305,5 +359,95 @@ fn airplay_db_to_gain(volume: f32) -> f32 {
         0.0
     } else {
         10.0f32.powf(volume.min(0.0) / 20.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    async fn check_pcm(path: &std::path::Path, expected: &[i16]) {
+        let bytes: Vec<_> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for _ in 0..100 {
+            if fs::read(path).unwrap_or_default().len() >= bytes.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn first_pcm_takes_over_and_old_sender_cannot_interfere() {
+        let dir = std::env::temp_dir().join(format!("aplay-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let player = dir.join("aplay");
+        let pcm = dir.join("output");
+        fs::write(
+            &player,
+            r#"#!/bin/sh
+exec cat >> "${0%/*}/output"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&player, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = AirPlayConfig::default();
+        config.output.aplay_path = player.to_string_lossy().into_owned();
+        let state = Arc::new(PlaybackState::new(0.25, "duck".into()));
+        let handler = Arc::new(AplayHandler {
+            volumes: Mutex::default(),
+            config: Arc::new(config),
+            state: state.clone(),
+        });
+        let format = AudioFormat {
+            codec: shairplay::AudioCodec::Pcm,
+            bits: 32,
+            channels: 1,
+            sample_rate: 44100,
+        };
+        let (send, mut recv) = tokio::sync::mpsc::channel(1);
+        let first = handler.clone();
+        let task = tokio::spawn(async move {
+            first.on_client_connected("same-host");
+            send.send(first.audio_init(format)).await.unwrap();
+            send.closed().await;
+            first.on_volume(-144.0);
+            first.on_client_disconnected("same-host");
+        });
+        let mut a = recv.recv().await.unwrap();
+        tokio::spawn(async move {
+            handler.on_client_connected("same-host");
+            let mut b = handler.audio_init(format);
+            b.audio_process(&[]);
+            assert!(!state.is_active());
+            a.audio_process(&[1.0]);
+            check_pcm(&pcm, &[32767]).await;
+            handler.on_volume(-144.0);
+            a.audio_process(&[0.5]);
+            check_pcm(&pcm, &[32767, 16383]).await;
+            b.audio_process(&[1.0]);
+            check_pcm(&pcm, &[32767, 16383, 0]).await;
+            handler.on_volume(0.0);
+            drop(recv);
+            task.await.unwrap();
+            a.audio_process(&[1.0]);
+            drop(a);
+            assert!(state.is_active());
+            state.set_ducked(true);
+            b.audio_process(&[1.0]);
+            state.set_ducked(false);
+            b.audio_process(&[1.0]);
+            check_pcm(&pcm, &[32767, 16383, 0, 8191, 32767]).await;
+            drop(b);
+            handler.on_client_disconnected("same-host");
+            assert!(!state.is_active());
+            assert!(handler.volumes.lock().unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }
