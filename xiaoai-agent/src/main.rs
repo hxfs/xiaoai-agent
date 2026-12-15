@@ -18,7 +18,7 @@ mod weather;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::Parser;
@@ -114,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                         cleanup_turn_leds(&device, &config.device).await;
                         agent.reset_session("wake keyword").await;
+                        agent.warmup_connection();
 
                         let state = TurnState {
                             config: config.clone(),
@@ -241,6 +242,9 @@ async fn run_session(
         let turn_id = turn.id();
         active_turn_id.store(turn_id, Ordering::Relaxed);
         state.device.show_led(led.led_listening).await;
+        let t_turn_start = Instant::now();
+        let mut capture_ms: u64 = 0;
+        let mut asr_ms: u64 = 0;
         let device_for_speech = state.device.clone();
         let maybe_stream = match state
             .asr
@@ -343,6 +347,7 @@ async fn run_session(
                 }
             }
         } else {
+            let t_cap = Instant::now();
             let pcm =
                 match record_utterance(state.config.capture.clone(), idle_timeout, &mut turn, {
                     let led_user_speaking = led.led_user_speaking;
@@ -364,14 +369,19 @@ async fn run_session(
                     }
                     Err(err) => return Err(err),
                 };
+            capture_ms = t_cap.elapsed().as_millis() as u64;
 
             state.device.show_led(led.led_thinking).await;
+            let t_asr = Instant::now();
             match state
                 .asr
                 .transcribe_pcm(&pcm, state.config.capture.sample_rate)
                 .await
             {
-                Ok(text) => text,
+                Ok(text) => {
+                    asr_ms = t_asr.elapsed().as_millis() as u64;
+                    text
+                }
                 Err(err) => {
                     speak_service_error(&state.device, led, ASR_SERVICE_ERROR_PROMPT).await;
                     return Err(err.context("ASR failed after retries"));
@@ -388,6 +398,7 @@ async fn run_session(
         }
         info!("USER_ASR text={command}");
 
+        let t_llm = Instant::now();
         let reply = match state.agent.run_turn(command).await {
             Ok(reply) => reply,
             Err(err) => {
@@ -395,11 +406,27 @@ async fn run_session(
                 return Err(err.context("LLM failed after retries"));
             }
         };
+        let llm_ms = t_llm.elapsed().as_millis() as u64;
         state.device.shut_led(led.led_thinking).await;
+        let reply_chars = reply.text.trim().chars().count();
+        let mut tts_ms: u64 = 0;
         if !reply.text.trim().is_empty() {
             state.device.show_led(led.led_speaking).await;
+            let t_tts = Instant::now();
             state.device.speak(&reply.text).await?;
+            tts_ms = t_tts.elapsed().as_millis() as u64;
         }
+        info!(
+            turn_id,
+            capture_ms,
+            asr_ms,
+            llm_ms,
+            tts_ms,
+            asr_plus_llm_ms = asr_ms + llm_ms,
+            total_ms = t_turn_start.elapsed().as_millis() as u64,
+            reply_chars,
+            "TURN_LATENCY"
+        );
         if reply.should_end {
             info!("agent ended conversation: {}", reply.end_reason);
             speech.finish_dialog(turn_id).await?;

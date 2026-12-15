@@ -1,13 +1,16 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
+use chrono::{Datelike, Weekday};
+use chrono_tz::Tz;
 use rig_core::client::CompletionClient;
 use rig_core::completion::Prompt;
 use rig_core::providers::{anthropic, openai};
 use rig_core::tool::server::{ToolServer, ToolServerHandle};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{timeout_duration, AppConfig, LlmProtocol, LlmThinkingMode};
 use crate::device::Device;
@@ -15,38 +18,111 @@ use crate::mcp::McpConnections;
 use crate::music::MusicService;
 use crate::tools::*;
 
-pub const SPEAKER_AGENT_INSTRUCTIONS: &str = concat!(
-    "你是小爱同学，一个运行在小爱音箱上的中文语音助手。",
-    "你运行在小爱音箱端侧；端侧程序负责语音唤醒、云端 ASR、TTS 和播放控制。",
-    "你负责根据用户文本请求完成任务并返回适合朗读的文本。",
-    "直接给最终答案，不要输出思考过程。",
-    "回答要自然、简短、适合直接朗读。",
-    "通常只说一到两句话，除非用户明确要求详细解释。",
-    "不要使用 Markdown，不要列太长的清单。",
-    "当用户询问当前时间、日期、天气或预报时，必须调用工具获得实时信息。",
-    "当用户询问新闻、最近发生的事、实时资料，或明确要求上网搜索时，必须调用 web_search 工具。",
-    "基于搜索结果回答时，要简短说明信息来源；搜索结果不足或互相矛盾时，要说无法确认。",
-    "当用户要求控制智能家居设备时，必须调用 Home Assistant 或 MCP 工具；",
-    "控制智能家居前优先调用 ha_search，根据自然名称和区域查找目标；不要仅凭设备类别猜测 Home Assistant domain，风扇、灯等设备也可能属于 switch。",
-    "ha_search 返回目标后必须使用完整 entity_id；查询当前状态调用 ha_get_state，控制设备调用 ha_call_service，多设备操作可调用 ha_bulk_control。",
-    "调用 ha_call_service 时使用 entity_id、实际 domain 和明确 service，不要把 friendly_name 当作 entity_id。",
-    "如果目标 state 是 unavailable 或 unknown，要告诉用户设备当前不可用，不要继续假装成功。",
-    "只有工具返回明确成功时才可以说操作完成。",
-    "如果工具返回错误、没有匹配设备或结果不明确，要说明无法确认，不要假装成功。",
-    "当用户要求播放、搜索、停止音乐或询问当前播放内容时，必须调用音乐工具。",
-    "用户只说播放某首歌或某位歌手时，优先调用 play_music_query，",
-    "这会替换当前队列并开始播放；用户说放点音乐、随便放点歌、随机播放时，调用 play_random_music；",
-    "用户说加入、添加到队列、稍后播放时，调用 add_music_to_play_queue；",
-    "用户明确说随机加几首到队列时，调用 add_random_music_to_play_queue。",
-    "用户说下一首、上一首、暂停、继续播放时，调用对应的音乐播放控制工具。",
-    "如果候选不明确或播放失败，再简短追问或说明原因。",
-    "当音乐工具提示需要网易云验证码登录，或用户要求登录网易云时，",
-    "先调用 request_music_login_code 发送验证码；用户报出短信数字后，",
-    "调用 submit_music_login_code 完成登录；登录 cookie 只在本次进程内保存。",
-    "当用户表达再见、拜拜、不用了、结束对话、先这样等结束意图时，",
-    "必须调用 end_conversation 工具，然后用一句简短自然的告别作为最终回复。",
-    "如果工具返回错误或信息不足，要坦率说明无法确认。"
-);
+fn weather_enabled(config: &AppConfig) -> bool {
+    !config.agent.weather.qweather_url.trim().is_empty()
+}
+
+fn web_search_enabled(config: &AppConfig) -> bool {
+    config.agent.web_search.enabled && !config.agent.web_search.api_key.trim().is_empty()
+}
+
+fn music_enabled(config: &AppConfig) -> bool {
+    config.music.enabled
+}
+
+fn netease_music_enabled(config: &AppConfig) -> bool {
+    config.music.enabled && config.music.provider.eq_ignore_ascii_case("netease")
+}
+
+fn mcp_enabled(config: &AppConfig) -> bool {
+    config.mcp.home_assistant.enabled || config.mcp.servers.iter().any(|server| server.enabled)
+}
+
+fn format_current_time(timezone: &str) -> String {
+    let tz: Tz = timezone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
+    let now = chrono::Utc::now().with_timezone(&tz);
+    let weekday = match now.weekday() {
+        Weekday::Mon => "星期一",
+        Weekday::Tue => "星期二",
+        Weekday::Wed => "星期三",
+        Weekday::Thu => "星期四",
+        Weekday::Fri => "星期五",
+        Weekday::Sat => "星期六",
+        Weekday::Sun => "星期日",
+    };
+    format!(
+        "{} {} {}（{}）",
+        now.format("%Y-%m-%d"),
+        weekday,
+        now.format("%H:%M"),
+        tz.name()
+    )
+}
+
+fn build_instructions(config: &AppConfig) -> String {
+    let mut parts = vec![
+        "你是小爱同学，一个运行在小爱音箱上的中文语音助手。".to_string(),
+        "你负责根据用户文本请求完成任务并返回适合朗读的文本。".to_string(),
+        "直接给最终答案，不要输出思考过程。".to_string(),
+        "回答要自然、口语化、简短、适合直接朗读；通常 1 到 2 句话、尽量控制在 40 字以内，除非用户明确要求详细解释。".to_string(),
+        "不要使用 Markdown、编号列表或网址。".to_string(),
+        format!(
+            "当前时间：{}。用户询问时间或日期时直接根据此时间回答，无需调用工具。",
+            format_current_time(&config.agent.timezone)
+        ),
+    ];
+
+    if weather_enabled(config) {
+        parts.push("当用户询问实时天气或预报时，调用 get_weather 工具获得实时信息。".to_string());
+    } else {
+        parts.push("当前未接入实时天气服务；用户询问实时天气或预报时，简短说明暂未接入天气服务，不要编造。".to_string());
+    }
+
+    if web_search_enabled(config) {
+        parts.push(
+            "当用户询问新闻、最近发生的事、实时资料，或明确要求上网搜索时，调用 web_search 工具；基于搜索结果回答时简短说明来源，不足或矛盾时说无法确认。"
+                .to_string(),
+        );
+    } else {
+        parts.push(
+            "当前未开启联网搜索；用户询问今天新闻、实时股价或最新实时动态时，简短说明未联网无法确认，不要编造。"
+                .to_string(),
+        );
+    }
+
+    if mcp_enabled(config) {
+        parts.push(concat!(
+            "当用户要求控制智能家居设备时，调用 Home Assistant 或 MCP 工具；",
+            "控制前优先调用 ha_search 查找目标，返回后使用完整 entity_id；",
+            "查询状态调用 ha_get_state，控制设备调用 ha_call_service，多设备调用 ha_bulk_control；",
+            "目标 state 为 unavailable 或 unknown 时如实告知，只有明确成功才说操作完成。"
+        ).to_string());
+    }
+
+    if music_enabled(config) {
+        parts.push(concat!(
+            "当用户要求播放、搜索、停止音乐或询问当前播放内容时，调用音乐工具：",
+            "播放指定歌曲或歌手优先调用 play_music_query；随机播放调用 play_random_music；",
+            "加入队列调用 add_music_to_play_queue 或 add_random_music_to_play_queue；",
+            "下一首、上一首、暂停、继续播放调用对应播控工具。"
+        ).to_string());
+        if netease_music_enabled(config) {
+            parts.push(
+                "需要网易云验证码登录时，先调用 request_music_login_code，再调用 submit_music_login_code。"
+                    .to_string(),
+            );
+        }
+    } else {
+        parts.push("当前未启用点歌服务；用户要求播放或控制音乐时，简短说明暂未接入音乐库。".to_string());
+    }
+
+    parts.push(
+        "当用户表达再见、拜拜、不用了、退下、结束对话、先这样等结束意图时，调用 end_conversation 工具，然后用一句简短自然的告别作为最终回复。"
+            .to_string(),
+    );
+    parts.push("只调用实际提供的工具；如果工具返回错误或信息不足，坦率说明无法确认，不要假装成功。".to_string());
+    parts.join("")
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentTurnResult {
@@ -63,6 +139,7 @@ pub struct AgentControl {
 
 pub struct AgentRuntime {
     config: Arc<AppConfig>,
+    http_client: reqwest::Client,
     tool_server: ToolServerHandle,
     _mcp: McpConnections,
     history: Mutex<Vec<(String, String)>>,
@@ -76,25 +153,90 @@ impl AgentRuntime {
         music: Arc<MusicService>,
     ) -> anyhow::Result<Self> {
         let control = Arc::new(Mutex::new(AgentControl::default()));
+        let http_client = reqwest::Client::builder()
+            .timeout(timeout_duration(config.llm.timeout_s))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .context("failed to create LLM HTTP client")?;
+
         let tool_server = ToolServer::new()
-            .tool(GetCurrentTime::new(config.clone()))
-            .tool(GetWeather::new(config.clone()))
-            .tool(WebSearch::new(config.clone()))
             .tool(EndConversation::new(control.clone()))
-            .tool(SearchMusic::new(music.clone()))
-            .tool(RequestMusicLoginCode::new(music.clone()))
-            .tool(SubmitMusicLoginCode::new(music.clone()))
-            .tool(PlayMusicQuery::new(music.clone()))
-            .tool(AddMusicToQueue::new(music.clone()))
-            .tool(AddRandomMusicToQueue::new(music.clone()))
-            .tool(PlayRandomMusic::new(music.clone()))
-            .tool(StopMusicPlayback::new(music.clone()))
-            .tool(PauseMusicPlayback::new(music.clone()))
-            .tool(ResumeMusicPlayback::new(music.clone()))
-            .tool(PlayNextMusic::new(music.clone()))
-            .tool(PlayPreviousMusic::new(music.clone()))
-            .tool(GetMusicStatus::new(music))
             .run();
+
+        let has_weather = weather_enabled(&config);
+        let has_search = web_search_enabled(&config);
+        let has_music = music_enabled(&config);
+        let has_netease = netease_music_enabled(&config);
+
+        if has_weather {
+            tool_server
+                .add_tool(GetWeather::new(config.clone()))
+                .await
+                .context("failed to register get_weather tool")?;
+        }
+        if has_search {
+            tool_server
+                .add_tool(WebSearch::new(config.clone()))
+                .await
+                .context("failed to register web_search tool")?;
+        }
+        if has_music {
+            tool_server
+                .add_tool(SearchMusic::new(music.clone()))
+                .await
+                .context("failed to register search_music tool")?;
+            if has_netease {
+                tool_server
+                    .add_tool(RequestMusicLoginCode::new(music.clone()))
+                    .await
+                    .context("failed to register request_music_login_code tool")?;
+                tool_server
+                    .add_tool(SubmitMusicLoginCode::new(music.clone()))
+                    .await
+                    .context("failed to register submit_music_login_code tool")?;
+            }
+            tool_server
+                .add_tool(PlayMusicQuery::new(music.clone()))
+                .await
+                .context("failed to register play_music_query tool")?;
+            tool_server
+                .add_tool(AddMusicToQueue::new(music.clone()))
+                .await
+                .context("failed to register add_music_to_queue tool")?;
+            tool_server
+                .add_tool(AddRandomMusicToQueue::new(music.clone()))
+                .await
+                .context("failed to register add_random_music_to_queue tool")?;
+            tool_server
+                .add_tool(PlayRandomMusic::new(music.clone()))
+                .await
+                .context("failed to register play_random_music tool")?;
+            tool_server
+                .add_tool(StopMusicPlayback::new(music.clone()))
+                .await
+                .context("failed to register stop_music_playback tool")?;
+            tool_server
+                .add_tool(PauseMusicPlayback::new(music.clone()))
+                .await
+                .context("failed to register pause_music_playback tool")?;
+            tool_server
+                .add_tool(ResumeMusicPlayback::new(music.clone()))
+                .await
+                .context("failed to register resume_music_playback tool")?;
+            tool_server
+                .add_tool(PlayNextMusic::new(music.clone()))
+                .await
+                .context("failed to register play_next_music tool")?;
+            tool_server
+                .add_tool(PlayPreviousMusic::new(music.clone()))
+                .await
+                .context("failed to register play_previous_music tool")?;
+            tool_server
+                .add_tool(GetMusicStatus::new(music))
+                .await
+                .context("failed to register get_music_status tool")?;
+        }
 
         let mcp = McpConnections::connect(config.clone(), tool_server.clone()).await;
         if let Err(err) = device.stop_audio().await {
@@ -104,16 +246,37 @@ impl AgentRuntime {
             protocol = ?config.llm.protocol,
             thinking = ?config.llm.thinking.mode,
             model = %config.llm.model,
+            weather_enabled = has_weather,
+            web_search_enabled = has_search,
+            music_enabled = has_music,
+            netease_login_enabled = has_netease,
             "LLM client configured"
         );
 
         Ok(Self {
             config,
+            http_client,
             tool_server,
             _mcp: mcp,
             history: Mutex::new(Vec::new()),
             control,
         })
+    }
+
+    pub fn warmup_connection(&self) {
+        let client = self.http_client.clone();
+        let url = self.config.llm.base_url.clone();
+        tokio::spawn(async move {
+            match client
+                .head(&url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
+                Ok(resp) => debug!(status = resp.status().as_u16(), "LLM TLS pre-warmed"),
+                Err(err) => debug!("LLM TLS pre-warm ignored: {err}"),
+            }
+        });
     }
 
     pub async fn run_turn(&self, message: &str) -> anyhow::Result<AgentTurnResult> {
@@ -136,20 +299,19 @@ impl AgentRuntime {
     }
 
     async fn prompt_once(&self, prompt: String) -> anyhow::Result<String> {
-        let http_client = reqwest::Client::builder()
-            .timeout(timeout_duration(self.config.llm.timeout_s))
-            .build()
-            .context("failed to create LLM HTTP client")?;
+        let instructions = build_instructions(&self.config);
+        let http_client = self.http_client.clone();
 
         match self.config.llm.protocol {
-            LlmProtocol::OpenAiChat => self.prompt_openai(http_client, prompt).await,
-            LlmProtocol::Anthropic => self.prompt_anthropic(http_client, prompt).await,
+            LlmProtocol::OpenAiChat => self.prompt_openai(http_client, &instructions, prompt).await,
+            LlmProtocol::Anthropic => self.prompt_anthropic(http_client, &instructions, prompt).await,
         }
     }
 
     async fn prompt_openai(
         &self,
         http_client: reqwest::Client,
+        instructions: &str,
         prompt: String,
     ) -> anyhow::Result<String> {
         let client = openai::Client::builder()
@@ -162,7 +324,7 @@ impl AgentRuntime {
 
         let agent = client
             .agent(self.config.llm.model.as_str())
-            .preamble(SPEAKER_AGENT_INSTRUCTIONS)
+            .preamble(instructions)
             .temperature(self.config.llm.temperature)
             .max_tokens(self.config.llm.max_tokens)
             .default_max_turns(3)
@@ -176,6 +338,7 @@ impl AgentRuntime {
     async fn prompt_anthropic(
         &self,
         http_client: reqwest::Client,
+        instructions: &str,
         prompt: String,
     ) -> anyhow::Result<String> {
         if self.config.llm.thinking.mode == LlmThinkingMode::Enabled {
@@ -197,7 +360,7 @@ impl AgentRuntime {
 
         let mut builder = client
             .agent(self.config.llm.model.as_str())
-            .preamble(SPEAKER_AGENT_INSTRUCTIONS)
+            .preamble(instructions)
             .max_tokens(self.config.llm.max_tokens)
             .default_max_turns(3)
             .additional_params(anthropic_thinking_params(
