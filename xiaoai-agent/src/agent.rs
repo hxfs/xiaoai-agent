@@ -4,12 +4,15 @@ use std::time::Duration;
 use anyhow::Context;
 use chrono::{Datelike, Weekday};
 use chrono_tz::Tz;
+use futures::StreamExt;
+use rig_core::agent::MultiTurnStreamItem;
 use rig_core::client::CompletionClient;
-use rig_core::completion::Prompt;
-use rig_core::providers::{anthropic, openai};
+use rig_core::streaming::{StreamedAssistantContent, StreamingPrompt};
 use rig_core::tool::server::{ToolServer, ToolServerHandle};
+use rig_core::providers::{anthropic, openai};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::{timeout_duration, AppConfig, LlmProtocol, LlmThinkingMode};
@@ -24,6 +27,10 @@ fn weather_enabled(config: &AppConfig) -> bool {
 
 fn web_search_enabled(config: &AppConfig) -> bool {
     config.agent.web_search.enabled && !config.agent.web_search.api_key.trim().is_empty()
+}
+
+fn daily_news_enabled(config: &AppConfig) -> bool {
+    !config.asr.open_ai.base_url.trim().is_empty()
 }
 
 fn music_enabled(config: &AppConfig) -> bool {
@@ -64,8 +71,8 @@ fn build_instructions(config: &AppConfig) -> String {
         "你是小爱同学，一个运行在小爱音箱上的中文语音助手。".to_string(),
         "你负责根据用户文本请求完成任务并返回适合朗读的文本。".to_string(),
         "直接给最终答案，不要输出思考过程。".to_string(),
-        "回答要自然、口语化、简短、适合直接朗读；通常 1 到 2 句话、尽量控制在 40 字以内，除非用户明确要求详细解释。".to_string(),
-        "不要使用 Markdown、编号列表或网址。".to_string(),
+        "回答要自然、口语化、简短、适合直接朗读；日常问答通常 1 到 2 句话、尽量控制在 40 字以内，除非用户明确要求详细解释或播报新闻。".to_string(),
+        "不要使用 Markdown、星号、编号符号或网址。".to_string(),
         format!(
             "当前时间：{}。用户询问时间或日期时直接根据此时间回答，无需调用工具。",
             format_current_time(&config.agent.timezone)
@@ -73,23 +80,27 @@ fn build_instructions(config: &AppConfig) -> String {
     ];
 
     if weather_enabled(config) {
-        parts.push("当用户询问实时天气或预报时，调用 get_weather 工具获得实时信息。".to_string());
+        parts.push("当用户询问实时天气或预报时，调用 1 次 get_weather 工具获得实时信息后直接口语回答。".to_string());
     } else {
         parts.push("当前未接入实时天气服务；用户询问实时天气或预报时，简短说明暂未接入天气服务，不要编造。".to_string());
     }
 
+    if daily_news_enabled(config) {
+        parts.push(concat!(
+            "当用户询问今日要闻、今天有什么新闻、财经或科技新闻时，优先只调用 1 次 get_daily_news 工具（不要再重复调用 web_search），",
+            "不受 40 字限制，用自然口语播报 4 到 5 条今日要闻（每条简明 1 句话，共约 150 到 220 字，用“第一条、第二条…”自然衔接），",
+            "播完可简短问一句是否想了解某条详情。"
+        ).to_string());
+    }
+
     if web_search_enabled(config) {
         parts.push(concat!(
-            "当用户询问新闻、最近发生的事、实时资料，或明确要求上网搜索时，调用 web_search 工具；",
-            "基于搜索结果回答时简短说明来源，不足或矛盾时说无法确认。",
-            "特别地，当用户询问今日新闻、今天有什么新闻、今日要闻、财经或科技新闻时，",
-            "调用 web_search（topic 传 news、max_results 传 5），不受 40 字限制，",
-            "用自然口语播报 3 到 5 条今日要闻（每条 1 句话、共约 140 到 220 字，用“第一条、第二条…”自然衔接），",
-            "播完可简短问一句是否想展开听某条详情。"
+            "当用户询问特定事件最新进展、实时资料或明确要求上网搜索时，调用 web_search 工具；",
+            "每轮最多只调用 1 次 web_search，拿到首次结果后立刻整理口语回答，严禁连续多次重复搜索；信息不足时直接说明无法确认。"
         ).to_string());
     } else {
         parts.push(
-            "当前未开启联网搜索；用户询问今天新闻、实时股价或最新实时动态时，简短说明未联网无法确认，不要编造。"
+            "当前未开启联网搜索；遇到超出知识范围的实时资料时，简短说明未联网无法确认，不要编造。"
                 .to_string(),
         );
     }
@@ -121,7 +132,7 @@ fn build_instructions(config: &AppConfig) -> String {
     }
 
     parts.push(
-        "当用户表达再见、拜拜、不用了、退下、结束对话、先这样等结束意图时，调用 end_conversation 工具，然后用一句简短自然的告别作为最终回复。"
+        "当用户表达再见、拜拜、不用了、退下、结束对话等结束意图时，调用 end_conversation 工具，然后用一句简短自然的告别作为最终回复。"
             .to_string(),
     );
     parts.push("只调用实际提供的工具；如果工具返回错误或信息不足，坦率说明无法确认，不要假装成功。".to_string());
@@ -133,12 +144,70 @@ pub struct AgentTurnResult {
     pub text: String,
     pub should_end: bool,
     pub end_reason: String,
+    pub first_token_ms: u64,
 }
 
 #[derive(Default)]
 pub struct AgentControl {
     pub should_end: bool,
     pub end_reason: String,
+}
+
+struct SentenceSplitter {
+    buf: String,
+    emitted_count: usize,
+}
+
+impl SentenceSplitter {
+    fn new() -> Self {
+        Self {
+            buf: String::new(),
+            emitted_count: 0,
+        }
+    }
+
+    fn push(&mut self, delta: &str) -> Vec<String> {
+        let mut ready = Vec::new();
+        for ch in delta.chars() {
+            // Strip stray Markdown formatting chars
+            if matches!(ch, '*' | '#' | '`') {
+                continue;
+            }
+            self.buf.push(ch);
+            let len = self.buf.chars().count();
+            let is_strong = matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n');
+            let is_soft = matches!(ch, '，' | ',' | '：' | ':');
+
+            let should_flush = if self.emitted_count == 0 {
+                // First sentence: flush aggressively to minimize time-to-first-audio
+                (is_strong && len >= 6) || (is_soft && len >= 10) || len >= 28
+            } else {
+                // Subsequent sentences: flush on natural sentence boundaries for smooth prosody
+                (is_strong && len >= 12) || (is_soft && len >= 36) || len >= 56
+            };
+
+            if should_flush {
+                let s = self.buf.trim().to_string();
+                self.buf.clear();
+                if !s.is_empty() {
+                    self.emitted_count += 1;
+                    ready.push(s);
+                }
+            }
+        }
+        ready
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        let s = self.buf.trim().to_string();
+        self.buf.clear();
+        if s.is_empty() {
+            None
+        } else {
+            self.emitted_count += 1;
+            Some(s)
+        }
+    }
 }
 
 pub struct AgentRuntime {
@@ -169,6 +238,7 @@ impl AgentRuntime {
             .run();
 
         let has_weather = weather_enabled(&config);
+        let has_daily_news = daily_news_enabled(&config);
         let has_search = web_search_enabled(&config);
         let has_music = music_enabled(&config);
         let has_netease = netease_music_enabled(&config);
@@ -178,6 +248,12 @@ impl AgentRuntime {
                 .add_tool(GetWeather::new(config.clone()))
                 .await
                 .context("failed to register get_weather tool")?;
+        }
+        if has_daily_news {
+            tool_server
+                .add_tool(GetDailyNews::new(config.clone()))
+                .await
+                .context("failed to register get_daily_news tool")?;
         }
         if has_search {
             tool_server
@@ -251,6 +327,7 @@ impl AgentRuntime {
             thinking = ?config.llm.thinking.mode,
             model = %config.llm.model,
             weather_enabled = has_weather,
+            daily_news_enabled = has_daily_news,
             web_search_enabled = has_search,
             music_enabled = has_music,
             netease_login_enabled = has_netease,
@@ -283,7 +360,13 @@ impl AgentRuntime {
         });
     }
 
-    pub async fn run_turn(&self, message: &str) -> anyhow::Result<AgentTurnResult> {
+    pub async fn run_turn_streaming(
+        &self,
+        message: &str,
+        sentence_tx: mpsc::Sender<String>,
+        device: &Device,
+        tip_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    ) -> anyhow::Result<AgentTurnResult> {
         {
             let mut control = self.control.lock().await;
             control.should_end = false;
@@ -291,7 +374,9 @@ impl AgentRuntime {
         }
 
         let prompt = self.prompt_with_history(message).await;
-        let text = self.prompt_once(prompt).await?;
+        let (text, first_token_ms) = self
+            .stream_once(prompt, sentence_tx, device, tip_handle)
+            .await?;
 
         let control = self.control.lock().await;
         self.push_history(message, &text).await;
@@ -299,25 +384,41 @@ impl AgentRuntime {
             text,
             should_end: control.should_end,
             end_reason: control.end_reason.clone(),
+            first_token_ms,
         })
     }
 
-    async fn prompt_once(&self, prompt: String) -> anyhow::Result<String> {
+    async fn stream_once(
+        &self,
+        prompt: String,
+        sentence_tx: mpsc::Sender<String>,
+        device: &Device,
+        tip_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    ) -> anyhow::Result<(String, u64)> {
         let instructions = build_instructions(&self.config);
         let http_client = self.http_client.clone();
 
         match self.config.llm.protocol {
-            LlmProtocol::OpenAiChat => self.prompt_openai(http_client, &instructions, prompt).await,
-            LlmProtocol::Anthropic => self.prompt_anthropic(http_client, &instructions, prompt).await,
+            LlmProtocol::OpenAiChat => {
+                self.stream_openai(http_client, &instructions, prompt, sentence_tx, device, tip_handle)
+                    .await
+            }
+            LlmProtocol::Anthropic => {
+                self.stream_anthropic(http_client, &instructions, prompt, sentence_tx, device, tip_handle)
+                    .await
+            }
         }
     }
 
-    async fn prompt_openai(
+    async fn stream_openai(
         &self,
         http_client: reqwest::Client,
         instructions: &str,
         prompt: String,
-    ) -> anyhow::Result<String> {
+        sentence_tx: mpsc::Sender<String>,
+        device: &Device,
+        tip_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    ) -> anyhow::Result<(String, u64)> {
         let client = openai::Client::builder()
             .api_key(self.config.llm.api_key.as_str())
             .base_url(self.config.llm.base_url.as_str())
@@ -331,20 +432,24 @@ impl AgentRuntime {
             .preamble(instructions)
             .temperature(self.config.llm.temperature)
             .max_tokens(self.config.llm.max_tokens)
-            .default_max_turns(3)
+            .default_max_turns(2)
             .additional_params(openai_thinking_params(&self.config.llm.thinking.mode))
             .tool_server_handle(self.tool_server.clone())
             .build();
 
-        Ok(agent.prompt(prompt).await?.trim().to_string())
+        let stream = agent.stream_prompt(prompt).await;
+        consume_stream(stream, sentence_tx, device, tip_handle).await
     }
 
-    async fn prompt_anthropic(
+    async fn stream_anthropic(
         &self,
         http_client: reqwest::Client,
         instructions: &str,
         prompt: String,
-    ) -> anyhow::Result<String> {
+        sentence_tx: mpsc::Sender<String>,
+        device: &Device,
+        tip_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    ) -> anyhow::Result<(String, u64)> {
         if self.config.llm.thinking.mode == LlmThinkingMode::Enabled {
             anyhow::ensure!(
                 self.config.llm.thinking.budget_tokens < self.config.llm.max_tokens,
@@ -366,7 +471,7 @@ impl AgentRuntime {
             .agent(self.config.llm.model.as_str())
             .preamble(instructions)
             .max_tokens(self.config.llm.max_tokens)
-            .default_max_turns(3)
+            .default_max_turns(2)
             .additional_params(anthropic_thinking_params(
                 &self.config.llm.thinking.mode,
                 self.config.llm.thinking.budget_tokens,
@@ -376,7 +481,8 @@ impl AgentRuntime {
         }
         let agent = builder.tool_server_handle(self.tool_server.clone()).build();
 
-        Ok(agent.prompt(prompt).await?.trim().to_string())
+        let stream = agent.stream_prompt(prompt).await;
+        consume_stream(stream, sentence_tx, device, tip_handle).await
     }
 
     pub async fn reset_session(&self, reason: &str) {
@@ -410,6 +516,67 @@ impl AgentRuntime {
     }
 }
 
+async fn consume_stream<R, E>(
+    mut stream: std::pin::Pin<Box<dyn futures::Stream<Item = Result<MultiTurnStreamItem<R>, E>> + Send>>,
+    sentence_tx: mpsc::Sender<String>,
+    device: &Device,
+    tip_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+) -> anyhow::Result<(String, u64)>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let t_start = std::time::Instant::now();
+    let mut splitter = SentenceSplitter::new();
+    let mut full_text = String::new();
+    let mut final_fallback = String::new();
+    let mut first_token_ms: u64 = 0;
+    let mut tip_played = false;
+
+    while let Some(item_res) = stream.next().await {
+        let item = item_res.map_err(|err| anyhow::anyhow!("LLM stream error: {err}"))?;
+        match item {
+            MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(t)) => {
+                if !t.text.is_empty() {
+                    if first_token_ms == 0 {
+                        first_token_ms = t_start.elapsed().as_millis() as u64;
+                    }
+                    full_text.push_str(&t.text);
+                    for sentence in splitter.push(&t.text) {
+                        let _ = sentence_tx.send(sentence).await;
+                    }
+                }
+            }
+            MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall {
+                tool_call,
+                ..
+            }) => {
+                let name = tool_call.function.name.as_str();
+                if !tip_played && matches!(name, "web_search" | "get_weather") {
+                    tip_played = true;
+                    let handle = device.spawn_tip_wait();
+                    *tip_handle.lock().await = Some(handle);
+                }
+            }
+            MultiTurnStreamItem::FinalResponse(resp) => {
+                let r = resp.response().trim();
+                if !r.is_empty() {
+                    final_fallback = r.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(tail) = splitter.finish() {
+        let _ = sentence_tx.send(tail).await;
+    } else if full_text.trim().is_empty() && !final_fallback.is_empty() {
+        full_text = final_fallback.clone();
+        let _ = sentence_tx.send(final_fallback).await;
+    }
+
+    Ok((full_text.trim().to_string(), first_token_ms))
+}
+
 fn openai_thinking_params(mode: &LlmThinkingMode) -> Value {
     match mode {
         LlmThinkingMode::Auto => json!({}),
@@ -437,7 +604,7 @@ fn anthropic_thinking_params(mode: &LlmThinkingMode, budget_tokens: u64) -> Valu
 
 #[cfg(test)]
 mod tests {
-    use super::{anthropic_thinking_params, openai_thinking_params};
+    use super::{anthropic_thinking_params, openai_thinking_params, SentenceSplitter};
     use crate::config::LlmThinkingMode;
     use serde_json::json;
 
@@ -462,5 +629,17 @@ mod tests {
         let params = openai_thinking_params(&LlmThinkingMode::Disabled);
         assert_eq!(params["enable_thinking"], false);
         assert_eq!(params["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    #[test]
+    fn splits_first_sentence_early_and_flushes_tail() {
+        let mut sp = SentenceSplitter::new();
+        let mut out = sp.push("今天杭州多云转晴，气温六到十五度，很适合出门。明天有小雨");
+        if let Some(tail) = sp.finish() {
+            out.push(tail);
+        }
+        assert!(out.len() >= 2);
+        assert!(out[0].contains("今天杭州多云转晴"));
+        assert_eq!(out.last().unwrap(), "明天有小雨");
     }
 }

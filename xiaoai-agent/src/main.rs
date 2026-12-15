@@ -5,6 +5,7 @@ mod base;
 mod capture;
 mod config;
 mod device;
+mod fastpath;
 mod logging;
 mod mcp;
 mod mcp_legacy_sse;
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::Parser;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tracing::{error, info, warn};
@@ -36,6 +37,7 @@ use crate::capture::{
 };
 use crate::config::{AppConfig, DeviceConfig};
 use crate::device::Device;
+use crate::fastpath::TimerManager;
 use crate::music::MusicService;
 use crate::speech::{SpeechHandle, SpeechService, SpeechServiceEvent, SpeechTurn};
 
@@ -68,11 +70,12 @@ async fn main() -> anyhow::Result<()> {
     let mut speech = SpeechService::bind(&config.runtime.speech_socket).await?;
     let speech_handle = speech.handle();
 
-    let device = Device::new(config.device.clone());
+    let device = Device::new(config.device.clone(), &config.asr.open_ai.base_url);
     let asr = AsrClient::new(config.asr.clone())?;
     let music = Arc::new(MusicService::new(config.clone(), device.clone())?);
     let airplay = AirPlayService::start(config.airplay.clone()).await?;
     let agent = Arc::new(AgentRuntime::new(config.clone(), device.clone(), music.clone()).await?);
+    let timers = TimerManager::new();
 
     info!(socket = %config.runtime.speech_socket, "xiaoai-agent ready");
     device
@@ -123,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
                             agent: agent.clone(),
                             music: music.clone(),
                             airplay: airplay.clone(),
+                            timers: timers.clone(),
                         };
                         let (followup_tx, followup_rx) = mpsc::channel(2);
                         let handle = speech_handle.clone();
@@ -191,6 +195,7 @@ struct TurnState {
     agent: Arc<AgentRuntime>,
     music: Arc<MusicService>,
     airplay: AirPlayService,
+    timers: TimerManager,
 }
 
 async fn reject_orphaned_turn(mut turn: SpeechTurn, speech: &SpeechHandle) {
@@ -398,40 +403,89 @@ async fn run_session(
         }
         info!("USER_ASR text={command}");
 
-        let t_llm = Instant::now();
-        let reply = match state.agent.run_turn(command).await {
-            Ok(reply) => reply,
-            Err(err) => {
-                speak_service_error(&state.device, led, LLM_SERVICE_ERROR_PROMPT).await;
-                return Err(err.context("LLM failed after retries"));
+        // 1. Local zero-LLM fast path (exit, time/date, hardware volume, countdown timers)
+        if let Some(fp) =
+            fastpath::try_handle(command, &state.config, &state.device, &state.timers).await
+        {
+            state.device.shut_led(led.led_thinking).await;
+            let mut tts_ms: u64 = 0;
+            if !fp.reply.is_empty() {
+                state.device.show_led(led.led_speaking).await;
+                let (tx, rx) = mpsc::channel(2);
+                let _ = tx.send(fp.reply.clone()).await;
+                drop(tx);
+                let tip_none = Arc::new(Mutex::new(None));
+                let stats = state.device.speak_stream(rx, tip_none, || {}).await?;
+                tts_ms = stats.total_ms;
             }
-        };
-        let llm_ms = t_llm.elapsed().as_millis() as u64;
-        state.device.shut_led(led.led_thinking).await;
-        let reply_chars = reply.text.trim().chars().count();
-        let mut tts_ms: u64 = 0;
-        if !reply.text.trim().is_empty() {
-            state.device.show_led(led.led_speaking).await;
-            let t_tts = Instant::now();
-            state.device.speak(&reply.text).await?;
-            tts_ms = t_tts.elapsed().as_millis() as u64;
-        }
-        info!(
-            turn_id,
-            capture_ms,
-            asr_ms,
-            llm_ms,
-            tts_ms,
-            asr_plus_llm_ms = asr_ms + llm_ms,
-            total_ms = t_turn_start.elapsed().as_millis() as u64,
-            reply_chars,
-            "TURN_LATENCY"
-        );
-        if reply.should_end {
-            info!("agent ended conversation: {}", reply.end_reason);
-            speech.finish_dialog(turn_id).await?;
-            state.agent.reset_session("agent ended conversation").await;
-            return Ok(());
+            info!(
+                turn_id,
+                action = fp.action,
+                capture_ms,
+                asr_ms,
+                tts_ms,
+                total_ms = t_turn_start.elapsed().as_millis() as u64,
+                "TURN_FASTPATH"
+            );
+            if fp.should_end {
+                speech.finish_dialog(turn_id).await?;
+                state.agent.reset_session(fp.action).await;
+                return Ok(());
+            }
+        } else {
+            // 2. Streaming LLM -> sentence-chunked streaming TTS pipeline
+            let t_llm = Instant::now();
+            let (sentence_tx, sentence_rx) = mpsc::channel::<String>(32);
+            let tip_handle: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+            let led_thinking = led.led_thinking;
+            let led_speaking = led.led_speaking;
+            let dev_for_led = state.device.clone();
+
+            let llm_fut = state.agent.run_turn_streaming(
+                command,
+                sentence_tx,
+                &state.device,
+                tip_handle.clone(),
+            );
+            let tts_fut = state.device.speak_stream(sentence_rx, tip_handle, move || {
+                let d = dev_for_led.clone();
+                tokio::spawn(async move {
+                    d.shut_led(led_thinking).await;
+                    d.show_led(led_speaking).await;
+                });
+            });
+
+            let (llm_res, tts_res) = tokio::join!(llm_fut, tts_fut);
+            let llm_ms = t_llm.elapsed().as_millis() as u64;
+            let reply = match llm_res {
+                Ok(reply) => reply,
+                Err(err) => {
+                    speak_service_error(&state.device, led, LLM_SERVICE_ERROR_PROMPT).await;
+                    return Err(err.context("LLM failed after retries"));
+                }
+            };
+            state.device.shut_led(led.led_thinking).await;
+            let tts_stats = tts_res?;
+            let reply_chars = reply.text.trim().chars().count();
+            info!(
+                turn_id,
+                capture_ms,
+                asr_ms,
+                first_token_ms = reply.first_token_ms,
+                llm_ms,
+                tts_ttfa_ms = tts_stats.ttfa_ms,
+                tts_ms = tts_stats.total_ms,
+                sentences = tts_stats.sentences,
+                total_ms = t_turn_start.elapsed().as_millis() as u64,
+                reply_chars,
+                "TURN_LATENCY"
+            );
+            if reply.should_end {
+                info!("agent ended conversation: {}", reply.end_reason);
+                speech.finish_dialog(turn_id).await?;
+                state.agent.reset_session("agent ended conversation").await;
+                return Ok(());
+            }
         }
 
         speech.continue_dialog(turn_id).await?;

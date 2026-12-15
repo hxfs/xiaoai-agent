@@ -131,6 +131,79 @@ impl Tool for GetWeather {
 }
 
 #[derive(Clone)]
+pub struct GetDailyNews {
+    config: Arc<AppConfig>,
+    client: reqwest::Client,
+}
+
+impl GetDailyNews {
+    pub fn new(config: Arc<AppConfig>) -> Self {
+        Self {
+            config,
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DailyNewsArgs {
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+impl Tool for GetDailyNews {
+    const NAME: &'static str = "get_daily_news";
+    type Error = ToolCallError;
+    type Args = DailyNewsArgs;
+    type Output = String;
+
+    async fn definition(&self, _: String) -> ToolDefinition {
+        definition(
+            Self::NAME,
+            "获取国内权威今日要闻（已缓存，毫秒级返回）。用于用户问今日要闻、今天有什么新闻、财经新闻、科技新闻。category 可传 general、finance 或 tech。",
+            json!({
+                "category": {"type": "string", "enum": ["general", "finance", "tech"]},
+                "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 8}
+            }),
+        )
+    }
+
+    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        let base = url::Url::parse(self.config.asr.open_ai.base_url.trim())
+            .context("invalid asr.open_ai.base_url for daily news")?;
+        let host = base
+            .host_str()
+            .context("missing host in asr.open_ai.base_url")?;
+        let port = base.port().unwrap_or(8092);
+        let category = match args.category.trim().to_lowercase().as_str() {
+            "finance" => "finance",
+            "tech" => "tech",
+            _ => "general",
+        };
+        let limit = args.limit.unwrap_or(5).clamp(1, 8);
+        let url = format!("http://{host}:{port}/v1/daily-news?category={category}&limit={limit}");
+        let resp = self
+            .client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .context("daily news request failed")?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .context("failed to read daily news response")?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("daily news HTTP {status}: {body}").into());
+        }
+        Ok(body)
+    }
+}
+
+#[derive(Clone)]
 pub struct WebSearch {
     config: Arc<AppConfig>,
     client: reqwest::Client,
