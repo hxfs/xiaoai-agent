@@ -30,10 +30,17 @@ impl WeatherService {
 
     async fn get_weather_inner(&self, requested_location: &str) -> anyhow::Result<Value> {
         let settings = &self.config.agent.weather;
+        let qweather_url = settings.qweather_url.trim();
         anyhow::ensure!(
-            !settings.qweather_url.trim().is_empty(),
+            !qweather_url.is_empty(),
             "agent.weather.qweather_url is empty"
         );
+
+        if qweather_url.eq_ignore_ascii_case("open-meteo") {
+            return self
+                .get_open_meteo_weather(requested_location, settings)
+                .await;
+        }
 
         let (location, label) = if requested_location.is_empty() {
             self.auto_ip_location(settings).await.unwrap_or_else(|err| {
@@ -58,10 +65,111 @@ impl WeatherService {
                 })
         };
 
-        let mut url = Url::parse(&settings.qweather_url)?;
+        let mut url = Url::parse(qweather_url)?;
         replace_query_pairs(&mut url, &[("location", &location)]);
         let data = self.fetch_json(url, settings).await?;
         Ok(summarize_daily_weather(&data, &label))
+    }
+
+    async fn get_open_meteo_weather(
+        &self,
+        requested_location: &str,
+        settings: &WeatherConfig,
+    ) -> anyhow::Result<Value> {
+        let target = if !requested_location.is_empty() {
+            requested_location.to_string()
+        } else if !settings.default_location.trim().is_empty() {
+            settings.default_location.trim().to_string()
+        } else {
+            String::new()
+        };
+
+        let (lat, lon, label) = if let Some((lat, lon)) = parse_lat_lon(&target) {
+            (lat, lon, target.clone())
+        } else if !target.is_empty() {
+            self.geocode_open_meteo(&target, settings).await?
+        } else {
+            let (coords, ip_label) = self.auto_ip_location(settings).await?;
+            let (lon, lat) = parse_lon_lat(&coords)
+                .context("failed to parse IP location coordinates")?;
+            (lat, lon, ip_label)
+        };
+
+        let tz = if self.config.agent.timezone.trim().is_empty() {
+            "Asia/Shanghai"
+        } else {
+            self.config.agent.timezone.trim()
+        };
+        let url = Url::parse_with_params(
+            "https://api.open-meteo.com/v1/forecast",
+            &[
+                ("latitude", format!("{lat:.4}")),
+                ("longitude", format!("{lon:.4}")),
+                (
+                    "current",
+                    "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
+                        .to_string(),
+                ),
+                (
+                    "daily",
+                    "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+                        .to_string(),
+                ),
+                ("timezone", tz.to_string()),
+                ("forecast_days", "3".to_string()),
+            ],
+        )?;
+        let data = self.fetch_json(url, settings).await?;
+        Ok(summarize_open_meteo_weather(&data, &label))
+    }
+
+    async fn geocode_open_meteo(
+        &self,
+        city: &str,
+        settings: &WeatherConfig,
+    ) -> anyhow::Result<(f64, f64, String)> {
+        let trimmed = city.trim();
+        let stripped = trimmed.trim_end_matches(['市', '区', '县']);
+        let candidates: Vec<&str> = if !stripped.is_empty() && stripped != trimmed {
+            vec![trimmed, stripped]
+        } else {
+            vec![trimmed]
+        };
+
+        for query in candidates {
+            let url = Url::parse_with_params(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                &[
+                    ("name", query),
+                    ("count", "1"),
+                    ("language", "zh"),
+                    ("format", "json"),
+                ],
+            )?;
+            let data = self.fetch_json(url, settings).await?;
+            if let Some(item) = data
+                .get("results")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+            {
+                let lat = item
+                    .get("latitude")
+                    .and_then(Value::as_f64)
+                    .context("Open-Meteo geocoding missing latitude")?;
+                let lon = item
+                    .get("longitude")
+                    .and_then(Value::as_f64)
+                    .context("Open-Meteo geocoding missing longitude")?;
+                let label = ["name", "admin1"]
+                    .iter()
+                    .filter_map(|k| item.get(k).and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Ok((lat, lon, if label.is_empty() { query.to_string() } else { label }));
+            }
+        }
+        anyhow::bail!("Open-Meteo could not find city: {trimmed}")
     }
 
     async fn auto_ip_location(&self, settings: &WeatherConfig) -> anyhow::Result<(String, String)> {
@@ -204,6 +312,102 @@ fn summarize_daily_weather(data: &Value, label: &str) -> Value {
         "location": label,
         "qweather_code": data.get("code"),
         "updated_at": data.get("updateTime"),
+        "forecast": forecast,
+    })
+}
+
+fn parse_lat_lon(s: &str) -> Option<(f64, f64)> {
+    let (a, b) = s.split_once(',')?;
+    let lat: f64 = a.trim().parse().ok()?;
+    let lon: f64 = b.trim().parse().ok()?;
+    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+        Some((lat, lon))
+    } else {
+        None
+    }
+}
+
+fn parse_lon_lat(s: &str) -> Option<(f64, f64)> {
+    let (a, b) = s.split_once(',')?;
+    let lon: f64 = a.trim().parse().ok()?;
+    let lat: f64 = b.trim().parse().ok()?;
+    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+        Some((lon, lat))
+    } else {
+        None
+    }
+}
+
+fn wmo_code_to_zh(code: i64) -> &'static str {
+    match code {
+        0 => "晴",
+        1 => "大部晴朗",
+        2 => "多云",
+        3 => "阴",
+        45 | 48 => "雾",
+        51 | 53 | 55 => "毛毛雨",
+        56 | 57 => "冻毛毛雨",
+        61 => "小雨",
+        63 => "中雨",
+        65 => "大雨",
+        66 | 67 => "冻雨",
+        71 => "小雪",
+        73 => "中雪",
+        75 => "大雪",
+        77 => "雪粒",
+        80 => "小阵雨",
+        81 => "阵雨",
+        82 => "强阵雨",
+        85 | 86 => "阵雪",
+        95 => "雷阵雨",
+        96 | 99 => "雷阵雨伴冰雹",
+        _ => "未知天气",
+    }
+}
+
+fn summarize_open_meteo_weather(data: &Value, label: &str) -> Value {
+    let current = data.get("current").map(|c| {
+        let code = c.get("weather_code").and_then(Value::as_i64).unwrap_or(-1);
+        json!({
+            "time": c.get("time"),
+            "weather": wmo_code_to_zh(code),
+            "temp_c": c.get("temperature_2m"),
+            "feels_like_c": c.get("apparent_temperature"),
+            "humidity_pct": c.get("relative_humidity_2m"),
+            "wind_kmh": c.get("wind_speed_10m"),
+        })
+    });
+
+    let mut forecast = Vec::new();
+    if let Some(daily) = data.get("daily") {
+        let dates = daily.get("time").and_then(Value::as_array);
+        let codes = daily.get("weather_code").and_then(Value::as_array);
+        let maxs = daily.get("temperature_2m_max").and_then(Value::as_array);
+        let mins = daily.get("temperature_2m_min").and_then(Value::as_array);
+        let rains = daily
+            .get("precipitation_probability_max")
+            .and_then(Value::as_array);
+        if let Some(dates) = dates {
+            for i in 0..dates.len().min(3) {
+                let code = codes
+                    .and_then(|a| a.get(i))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(-1);
+                forecast.push(json!({
+                    "date": dates.get(i),
+                    "weather": wmo_code_to_zh(code),
+                    "temp_min_c": mins.and_then(|a| a.get(i)),
+                    "temp_max_c": maxs.and_then(|a| a.get(i)),
+                    "rain_prob_pct": rains.and_then(|a| a.get(i)),
+                }));
+            }
+        }
+    }
+
+    json!({
+        "location": label,
+        "provider": "open-meteo",
+        "current": current,
         "forecast": forecast,
     })
 }

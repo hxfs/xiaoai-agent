@@ -116,7 +116,7 @@ impl Tool for GetWeather {
     async fn definition(&self, _: String) -> ToolDefinition {
         definition(
             Self::NAME,
-            "查询天气预报。location 可传 QWeather location，例如 114.1,30.52；留空按当前 IP 定位。",
+            "查询实时天气与未来三天预报。location 可传中文城市名（例如 杭州、北京）；用户未指定城市时留空，自动查默认城市。",
             json!({"location": {"type": ["string", "null"]}}),
         )
     }
