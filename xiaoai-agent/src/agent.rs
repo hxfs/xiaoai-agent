@@ -634,7 +634,7 @@ mod tests {
     #[test]
     fn splits_first_sentence_early_and_flushes_tail() {
         let mut sp = SentenceSplitter::new();
-        let mut out = sp.push("今天杭州多云转晴，气温六到十五度，很适合出门。明天有小雨");
+        let mut out = sp.push("今天杭州多云转晴，气温六到十五度非常舒适，很适合出门走走。明天有小雨");
         if let Some(tail) = sp.finish() {
             out.push(tail);
         }
