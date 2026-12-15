@@ -48,6 +48,14 @@ struct MusicState {
     /// Bumped on every playback change so the auto-advance watcher never acts
     /// on a state it did not observe.
     generation: u64,
+    /// A wake-word conversation is in progress (from wake until the session
+    /// ends). Music started meanwhile waits for the spoken reply.
+    in_turn: bool,
+    /// `current` should start playing once the conversation ends.
+    pending_start: bool,
+    /// A playback command asked to close the conversation after the reply so
+    /// the music can start instead of waiting in the follow-up window.
+    end_requested: bool,
 }
 
 impl MusicState {
@@ -134,17 +142,21 @@ impl MusicService {
     pub async fn play_query(&self, query: &str, song_id: &str) -> Value {
         match self.resolve_one(query, song_id).await {
             Ok(item) => {
-                let play = self.device.play_url(&item.url).await;
-                match play {
-                    Ok(()) => {
-                        let mut state = self.state.lock().await;
-                        state.current = Some(item.clone());
-                        state.queue.clear();
-                        state.history.clear();
-                        state.paused = false;
-                        state.mark_started();
-                        json!({"playing": true, "song": item.song, "queue_size": state.queue.len()})
-                    }
+                {
+                    let mut state = self.state.lock().await;
+                    state.current = Some(item.clone());
+                    state.queue.clear();
+                    state.history.clear();
+                    state.paused = false;
+                    state.mark_started();
+                }
+                match self.start_current(&item.url).await {
+                    Ok(deferred) => json!({
+                        "playing": true,
+                        "starts_after_reply": deferred,
+                        "song": item.song,
+                        "queue_size": 0,
+                    }),
                     Err(err) => json!({"error": err.to_string(), "song": item.song}),
                 }
             }
@@ -247,7 +259,19 @@ impl MusicService {
         // An explicit pause wins over the wake-word interruption. Without
         // clearing it, restore_after_interruption() would resume playback as
         // soon as the conversation ends.
-        let interruption = self.state.lock().await.interruption.take();
+        let interruption = {
+            let mut state = self.state.lock().await;
+            state.pending_start = false;
+            state.end_requested = state.in_turn;
+            state.interruption.take()
+        };
+        if interruption == Some(InterruptionAction::Pause) {
+            // The wake word already paused the player. Signalling again would
+            // also freeze the "请稍等" tip that is playing through miplayer
+            // while this tool runs, and it would replay on the next resume.
+            self.state.lock().await.paused = true;
+            return json!({"paused": true});
+        }
         if interruption == Some(InterruptionAction::Duck) {
             if let Err(err) = self.device.unduck_audio().await {
                 warn!("failed to restore music volume before pausing: {err:?}");
@@ -264,9 +288,13 @@ impl MusicService {
     }
 
     pub async fn resume(&self) -> Value {
-        let (current, interruption) = {
+        let (current, interruption, in_turn) = {
             let mut state = self.state.lock().await;
-            (state.current.clone(), state.interruption.take())
+            (
+                state.current.clone(),
+                state.interruption.take(),
+                state.in_turn,
+            )
         };
         let Some(current) = current else {
             return json!({"playing": false, "error": "no current song"});
@@ -280,6 +308,24 @@ impl MusicService {
         // stopped by the system); restart the current track in that case
         // instead of reporting success over silence.
         let restarted = !self.player_alive().await;
+        if in_turn {
+            // Resume once the reply has been spoken: a live (stopped) player is
+            // continued by restore_after_interruption(), a dead one restarted.
+            let mut state = self.state.lock().await;
+            state.paused = false;
+            state.end_requested = true;
+            if restarted {
+                state.pending_start = true;
+                state.started_at = None;
+            } else {
+                state.interruption = Some(InterruptionAction::Pause);
+            }
+            return json!({
+                "playing": true,
+                "starts_after_reply": true,
+                "restarted_from_beginning": restarted,
+            });
+        }
         let resumed = if restarted {
             self.device.play_url(&current.url).await
         } else {
@@ -299,7 +345,13 @@ impl MusicService {
     }
 
     pub async fn stop(&self) -> Value {
-        self.restore_after_interruption().await;
+        {
+            let mut state = self.state.lock().await;
+            state.pending_start = false;
+            state.end_requested = state.in_turn;
+        }
+        // Continue a wake-paused player first so the kill below takes effect.
+        self.release_interruption().await;
         let stopped = self.device.stop_audio().await;
         let mut state = self.state.lock().await;
         state.current = None;
@@ -317,7 +369,9 @@ impl MusicService {
     pub async fn interrupt_for_wake(&self) -> bool {
         let mode = self.interruption_mode();
         {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            state.in_turn = true;
+            state.end_requested = false;
             if state.interruption.is_some() {
                 return true;
             }
@@ -353,7 +407,42 @@ impl MusicService {
         true
     }
 
+    /// Called when the conversation ends: starts music that was requested
+    /// during it, then undoes the wake-word interruption.
     pub async fn restore_after_interruption(&self) {
+        let pending_url = {
+            let mut state = self.state.lock().await;
+            state.in_turn = false;
+            state.end_requested = false;
+            if std::mem::take(&mut state.pending_start) {
+                state.current.as_ref().map(|item| item.url.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(url) = pending_url {
+            // play_url_command replaces any player paused by the wake word; the
+            // release below continues it so the pending kill completes.
+            match self.device.play_url(&url).await {
+                Ok(()) => {
+                    let mut state = self.state.lock().await;
+                    state.paused = false;
+                    state.mark_started();
+                    info!("music started after the reply");
+                }
+                Err(err) => warn!("failed to start music after the reply: {err:?}"),
+            }
+        }
+        self.release_interruption().await;
+    }
+
+    /// Whether a playback command asked to end the conversation after the
+    /// current reply. Clears the request.
+    pub async fn take_end_request(&self) -> bool {
+        std::mem::take(&mut self.state.lock().await.end_requested)
+    }
+
+    async fn release_interruption(&self) {
         let action = {
             let mut state = self.state.lock().await;
             state.interruption.take()
@@ -503,7 +592,7 @@ impl MusicService {
             state.mark_started();
             item
         };
-        self.device.play_url(&item.url).await?;
+        self.start_current(&item.url).await?;
         Ok(item)
     }
 
@@ -523,8 +612,24 @@ impl MusicService {
             state.mark_started();
             item
         };
-        self.device.play_url(&item.url).await?;
+        self.start_current(&item.url).await?;
         Ok(item)
+    }
+
+    /// Plays `url` (already set as `current`) now, or, during a conversation,
+    /// defers it until the reply has been spoken. Returns whether it deferred.
+    async fn start_current(&self, url: &str) -> anyhow::Result<bool> {
+        {
+            let mut state = self.state.lock().await;
+            if state.in_turn {
+                state.pending_start = true;
+                state.end_requested = true;
+                state.started_at = None;
+                return Ok(true);
+            }
+        }
+        self.device.play_url(url).await?;
+        Ok(false)
     }
 
     /// Spawns the watcher that moves to the next queued track when the player
@@ -1053,6 +1158,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn music_requested_in_conversation_starts_after_the_reply() {
+        let h = Harness::new();
+        h.queue(&["a", "b"]).await;
+        assert!(!h.music.interrupt_for_wake().await);
+        let result = h.music.next().await;
+        assert_eq!(result["playing"], true);
+        assert!(h.log().is_empty(), "nothing may play over the reply");
+        assert!(h.music.take_end_request().await);
+        assert!(!h.music.take_end_request().await);
+
+        h.music.restore_after_interruption().await;
+        assert_eq!(h.log(), vec!["play http://music.test/a"]);
+        assert!(h.music.state.lock().await.started_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn next_during_wake_pause_switches_after_the_reply() {
+        let h = Harness::new();
+        h.queue(&["a", "b"]).await;
+        h.music.next().await;
+        assert!(h.music.interrupt_for_wake().await);
+        h.music.next().await;
+        assert_eq!(h.log(), vec!["play http://music.test/a", "pause"]);
+
+        h.music.restore_after_interruption().await;
+        // The new track starts, then the wake-paused player is continued so
+        // its pending kill from play_url_command completes.
+        assert_eq!(
+            h.log(),
+            vec![
+                "play http://music.test/a",
+                "pause",
+                "play http://music.test/b",
+                "resume",
+            ]
+        );
+        assert_eq!(h.current().await.as_deref(), Some("b"));
+        assert!(!h.music.state.lock().await.paused);
+    }
+
+    #[tokio::test]
+    async fn resume_in_conversation_waits_for_the_reply() {
+        let h = Harness::new();
+        h.queue(&["a"]).await;
+        h.music.next().await;
+        h.music.pause().await;
+        assert!(!h.music.interrupt_for_wake().await);
+        let result = h.music.resume().await;
+        assert_eq!(result["starts_after_reply"], true);
+        assert_eq!(h.log(), vec!["play http://music.test/a", "pause"]);
+        assert!(h.music.take_end_request().await);
+
+        h.music.restore_after_interruption().await;
+        assert_eq!(h.log(), vec!["play http://music.test/a", "pause", "resume"]);
+    }
+
+    #[tokio::test]
+    async fn stop_in_conversation_cancels_the_pending_start() {
+        let h = Harness::new();
+        h.queue(&["a"]).await;
+        h.music.interrupt_for_wake().await;
+        h.music.next().await;
+        h.music.stop().await;
+        h.music.restore_after_interruption().await;
+        assert_eq!(h.log(), vec!["stop"]);
+        assert_eq!(h.current().await, None);
+    }
+
+    #[tokio::test]
     async fn explicit_pause_survives_end_of_conversation() {
         let h = Harness::new();
         h.queue(&["a", "b"]).await;
@@ -1060,7 +1234,8 @@ mod tests {
         assert!(h.music.interrupt_for_wake().await);
         h.music.pause().await;
         h.music.restore_after_interruption().await;
-        assert_eq!(h.log(), vec!["play http://music.test/a", "pause", "pause"]);
+        // The wake already paused the player; the tool must not signal again.
+        assert_eq!(h.log(), vec!["play http://music.test/a", "pause"]);
         assert!(h.music.state.lock().await.paused);
     }
 

@@ -489,6 +489,14 @@ async fn run_session(
                 state.agent.reset_session("agent ended conversation").await;
                 return Ok(());
             }
+            if state.music.take_end_request().await {
+                // Playback commands close the conversation so the music starts
+                // right after the reply instead of after the follow-up window.
+                info!("music command ended conversation");
+                speech.finish_dialog(turn_id).await?;
+                state.agent.reset_session("music command").await;
+                return Ok(());
+            }
         }
 
         speech.continue_dialog(turn_id).await?;
