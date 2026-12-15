@@ -1,0 +1,65 @@
+name: Build XiaoAI Agent (Gitea Local CI)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths:
+      - ".gitea/workflows/build-agent.yml"
+      - "xiaoai-agent/**"
+  workflow_dispatch:
+
+env:
+  RUST_TOOLCHAIN: "1.96.0"
+  RUST_TARGET: armv7-unknown-linux-gnueabihf
+  ZIGBUILD_TARGET: armv7-unknown-linux-gnueabihf.2.25
+  ZIG_VERSION: "0.16.0"
+  AGENT_DIR: xiaoai-agent
+
+jobs:
+  build-agent:
+    name: Build ARMv7 binary (179 linux-heavy)
+    runs-on: linux-heavy
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust & Zig & cargo-zigbuild
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$HOME/.local/zig:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          fi
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup target add "$RUST_TARGET" --toolchain "$RUST_TOOLCHAIN"
+
+          if ! command -v zig >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local"
+            curl -fSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+            tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+            ln -sfn "$HOME/.local/zig-x86_64-linux-${ZIG_VERSION}" "$HOME/.local/zig"
+            rm -f /tmp/zig.tar.xz
+          fi
+
+          if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+            cargo +"$RUST_TOOLCHAIN" install cargo-zigbuild --locked --version 0.23.0
+          fi
+
+      - name: Check & Build release binary
+        working-directory: ${{ env.AGENT_DIR }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$HOME/.local/zig:$PATH"
+          cargo +"$RUST_TOOLCHAIN" check --locked --bin xiaoai-agent
+          cargo +"$RUST_TOOLCHAIN" zigbuild --release --locked --target "$ZIGBUILD_TARGET" --bin xiaoai-agent
+          file "target/$RUST_TARGET/release/xiaoai-agent"
+          ls -lh "target/$RUST_TARGET/release/xiaoai-agent"
+
+      - name: Upload ARMv7 artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: xiaoai-agent-armv7-glibc-2.25
+          path: xiaoai-agent/target/armv7-unknown-linux-gnueabihf/release/xiaoai-agent
