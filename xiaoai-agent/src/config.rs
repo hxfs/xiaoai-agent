@@ -447,6 +447,10 @@ pub struct MusicConfig {
     pub enabled: bool,
     pub provider: String,
     pub interruption: MusicInterruptionConfig,
+    /// Shell probe that exits 0 while the music player process (started by
+    /// `device.play_url_command`) is still running. Used to auto-advance the
+    /// queue when a track ends.
+    pub player_alive_command: String,
     pub netease: NeteaseConfig,
     pub navidrome: NavidromeConfig,
 }
@@ -457,6 +461,7 @@ impl Default for MusicConfig {
             enabled: false,
             provider: "navidrome".to_string(),
             interruption: MusicInterruptionConfig::default(),
+            player_alive_command: "pidof miplayer >/dev/null 2>&1".to_string(),
             netease: NeteaseConfig::default(),
             navidrome: NavidromeConfig::default(),
         }

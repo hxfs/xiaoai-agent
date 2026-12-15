@@ -505,7 +505,7 @@ music_tool!(
     PlayMusicQuery,
     PlayMusicArgs,
     "play_music_query",
-    "替换当前队列并开始循环播放。可以传自然语言查询，例如 周杰伦 晴天；也可以传 search_music_library 返回的 song_id。",
+    "替换当前队列并开始播放这一首（播完即结束；想连续听多首用 play_random_music 或 add_music_to_play_queue）。可以传自然语言查询，例如 周杰伦 晴天；也可以传 search_music_library 返回的 song_id。",
     json!({
         "query": {"type": "string"},
         "song_id": {"type": "string"}

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use rand::RngCore;
@@ -6,11 +7,18 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
-use tracing::warn;
+use tokio::time::MissedTickBehavior;
+use tracing::{info, warn};
 use url::Url;
 
 use crate::config::{require_music_enabled, timeout_duration, AppConfig};
 use crate::device::Device;
+use crate::shell::run_shell;
+
+/// How often the auto-advance watcher probes the player process.
+const AUTO_ADVANCE_POLL: Duration = Duration::from_secs(1);
+/// A freshly started player needs a moment before its process can be probed.
+const AUTO_ADVANCE_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Song {
@@ -35,6 +43,23 @@ struct MusicState {
     history: Vec<QueueItem>,
     paused: bool,
     interruption: Option<InterruptionAction>,
+    /// When the current track was handed to the player; `None` when idle.
+    started_at: Option<Instant>,
+    /// Bumped on every playback change so the auto-advance watcher never acts
+    /// on a state it did not observe.
+    generation: u64,
+}
+
+impl MusicState {
+    fn mark_started(&mut self) {
+        self.started_at = Some(Instant::now());
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn mark_idle(&mut self) {
+        self.started_at = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +142,7 @@ impl MusicService {
                         state.queue.clear();
                         state.history.clear();
                         state.paused = false;
+                        state.mark_started();
                         json!({"playing": true, "song": item.song, "queue_size": state.queue.len()})
                     }
                     Err(err) => json!({"error": err.to_string(), "song": item.song}),
@@ -218,6 +244,15 @@ impl MusicService {
         if !self.has_current().await {
             return json!({"paused": false, "error": "no current song"});
         }
+        // An explicit pause wins over the wake-word interruption. Without
+        // clearing it, restore_after_interruption() would resume playback as
+        // soon as the conversation ends.
+        let interruption = self.state.lock().await.interruption.take();
+        if interruption == Some(InterruptionAction::Duck) {
+            if let Err(err) = self.device.unduck_audio().await {
+                warn!("failed to restore music volume before pausing: {err:?}");
+            }
+        }
         let paused = self.device.pause_audio().await;
         match paused {
             Ok(()) => {
@@ -229,14 +264,35 @@ impl MusicService {
     }
 
     pub async fn resume(&self) -> Value {
-        if !self.has_current().await {
+        let (current, interruption) = {
+            let mut state = self.state.lock().await;
+            (state.current.clone(), state.interruption.take())
+        };
+        let Some(current) = current else {
             return json!({"playing": false, "error": "no current song"});
+        };
+        if interruption == Some(InterruptionAction::Duck) {
+            if let Err(err) = self.device.unduck_audio().await {
+                warn!("failed to restore music volume before resuming: {err:?}");
+            }
         }
-        let resumed = self.device.resume_audio().await;
+        // The paused player may be gone (killed by another audio command, or
+        // stopped by the system); restart the current track in that case
+        // instead of reporting success over silence.
+        let restarted = !self.player_alive().await;
+        let resumed = if restarted {
+            self.device.play_url(&current.url).await
+        } else {
+            self.device.resume_audio().await
+        };
         match resumed {
             Ok(()) => {
-                self.state.lock().await.paused = false;
-                json!({"playing": true})
+                let mut state = self.state.lock().await;
+                state.paused = false;
+                if restarted {
+                    state.mark_started();
+                }
+                json!({"playing": true, "restarted_from_beginning": restarted})
             }
             Err(err) => json!({"playing": false, "error": err.to_string()}),
         }
@@ -251,6 +307,7 @@ impl MusicService {
         state.history.clear();
         state.paused = false;
         state.interruption = None;
+        state.mark_idle();
         match stopped {
             Ok(()) => json!({"stopped": true}),
             Err(err) => json!({"stopped": false, "error": err.to_string()}),
@@ -443,6 +500,7 @@ impl MusicService {
             }
             state.current = Some(item.clone());
             state.paused = false;
+            state.mark_started();
             item
         };
         self.device.play_url(&item.url).await?;
@@ -462,10 +520,79 @@ impl MusicService {
             }
             state.current = Some(item.clone());
             state.paused = false;
+            state.mark_started();
             item
         };
         self.device.play_url(&item.url).await?;
         Ok(item)
+    }
+
+    /// Spawns the watcher that moves to the next queued track when the player
+    /// process exits at the end of a song.
+    pub fn spawn_auto_advance(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(AUTO_ADVANCE_POLL);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                self.auto_advance_tick().await;
+            }
+        });
+    }
+
+    async fn auto_advance_tick(&self) {
+        let generation = {
+            let state = self.state.lock().await;
+            let settled = state
+                .started_at
+                .is_some_and(|started| started.elapsed() >= AUTO_ADVANCE_GRACE);
+            if state.current.is_none() || state.paused || state.interruption.is_some() || !settled {
+                return;
+            }
+            state.generation
+        };
+        if self.player_alive().await {
+            return;
+        }
+        let has_next = {
+            let mut state = self.state.lock().await;
+            // A tool call may have changed playback while the probe ran.
+            if state.generation != generation || state.paused || state.interruption.is_some() {
+                return;
+            }
+            if state.queue.is_empty() {
+                if let Some(finished) = state.current.take() {
+                    state.history.push(finished);
+                }
+                state.mark_idle();
+                info!("music queue finished");
+                false
+            } else {
+                true
+            }
+        };
+        if has_next {
+            match self.play_next_from_queue().await {
+                Ok(item) => info!(song = %item.song.name, "music auto-advanced to next track"),
+                Err(err) => warn!("music auto-advance failed: {err:?}"),
+            }
+        }
+    }
+
+    /// Whether the player process is still running. Probe failures count as
+    /// alive so a broken probe never skips through the queue.
+    async fn player_alive(&self) -> bool {
+        let probe = self.config.music.player_alive_command.trim();
+        if probe.is_empty() {
+            return true;
+        }
+        match run_shell(probe).await {
+            Ok(result) => result.exit_code == 0,
+            Err(err) => {
+                warn!("music player probe failed: {err}");
+                true
+            }
+        }
     }
 
     fn interruption_mode(&self) -> InterruptionAction {
@@ -496,6 +623,16 @@ impl MusicService {
     }
 
     async fn search_navidrome(&self, query: &str, limit: usize) -> anyhow::Result<Vec<Song>> {
+        for candidate in navidrome_query_candidates(query) {
+            let songs = self.search_navidrome_once(&candidate, limit).await?;
+            if !songs.is_empty() {
+                return Ok(songs);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    async fn search_navidrome_once(&self, query: &str, limit: usize) -> anyhow::Result<Vec<Song>> {
         let data = self
             .navidrome_request(
                 "/rest/search3.view",
@@ -661,6 +798,39 @@ impl MusicService {
     }
 }
 
+/// Queries to try in order until Navidrome returns a match. The LLM sometimes
+/// passes spoken phrasing ("林间鸟的竹林听雨", trailing "。") that the
+/// word-based search cannot match, so fall back to looser variants.
+fn navidrome_query_candidates(query: &str) -> Vec<String> {
+    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let original = collapse(query);
+    let cleaned = collapse(
+        &query
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '\'' {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>(),
+    );
+    let without_de = collapse(&cleaned.replace('的', " "));
+    let longest = without_de
+        .split(' ')
+        .max_by_key(|token| token.chars().count())
+        .unwrap_or("")
+        .to_string();
+    let mut candidates: Vec<String> = Vec::new();
+    for candidate in [original, cleaned, without_de, longest] {
+        if !candidate.is_empty() && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
 fn split_many(text: &str) -> Vec<String> {
     text.split(['\n', ';', '；'])
         .map(str::trim)
@@ -755,4 +925,220 @@ fn subsonic_token(password: &str) -> (String, String) {
         .collect::<String>();
     let token = format!("{:x}", md5::compute(format!("{password}{salt}")));
     (salt, token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::config::DeviceConfig;
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+    /// MusicService whose device commands only append to a log file; the
+    /// player counts as alive while `alive` exists.
+    struct Harness {
+        dir: PathBuf,
+        log: PathBuf,
+        alive: PathBuf,
+        music: Arc<MusicService>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "xiaoai-music-test-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("log");
+            let alive = dir.join("alive");
+            let (l, a) = (log.display(), alive.display());
+            let mut config = AppConfig::default();
+            config.music.enabled = true;
+            config.music.player_alive_command = format!("test -f {a}");
+            config.device = DeviceConfig {
+                play_url_command: format!("echo play {{url}} >> {l}; touch {a}"),
+                pause_audio_command: format!("echo pause >> {l}"),
+                resume_audio_command: format!("echo resume >> {l}"),
+                stop_audio_command: format!("echo stop >> {l}; rm -f {a}"),
+                duck_audio_command: format!("echo duck >> {l}"),
+                unduck_audio_command: format!("echo unduck >> {l}"),
+                ..DeviceConfig::default()
+            };
+            let device = Device::new(config.device.clone(), "http://127.0.0.1:1/v1");
+            let music = Arc::new(MusicService::new(Arc::new(config), device).unwrap());
+            Self {
+                dir,
+                log,
+                alive,
+                music,
+            }
+        }
+
+        fn log(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(ToString::to_string)
+                .collect()
+        }
+
+        fn player_exits(&self) {
+            let _ = std::fs::remove_file(&self.alive);
+        }
+
+        async fn queue(&self, ids: &[&str]) {
+            self.music.state.lock().await.queue = ids.iter().map(|id| item(id)).collect();
+        }
+
+        /// Pretend the current track started long enough ago to be probed.
+        async fn age_current_track(&self) {
+            self.music.state.lock().await.started_at =
+                Instant::now().checked_sub(Duration::from_secs(10));
+        }
+
+        async fn current(&self) -> Option<String> {
+            self.music
+                .state
+                .lock()
+                .await
+                .current
+                .as_ref()
+                .map(|item| item.song.id.clone())
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn item(id: &str) -> QueueItem {
+        QueueItem {
+            song: Song {
+                id: id.to_string(),
+                name: id.to_string(),
+                artists: Vec::new(),
+                album: String::new(),
+                duration_ms: None,
+                fee: None,
+            },
+            url: format!("http://music.test/{id}"),
+        }
+    }
+
+    #[test]
+    fn query_candidates_fall_back_to_looser_variants() {
+        assert_eq!(navidrome_query_candidates("  晚风  "), vec!["晚风"]);
+        assert_eq!(
+            navidrome_query_candidates("春日序曲。"),
+            vec!["春日序曲。", "春日序曲"]
+        );
+        assert_eq!(
+            navidrome_query_candidates("林间鸟的竹林听雨"),
+            vec!["林间鸟的竹林听雨", "林间鸟 竹林听雨", "竹林听雨"]
+        );
+        assert_eq!(
+            navidrome_query_candidates("Don't Stop"),
+            vec!["Don't Stop", "Don't"]
+        );
+        assert!(navidrome_query_candidates(" 。 ")
+            .iter()
+            .all(|c| !c.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn explicit_pause_survives_end_of_conversation() {
+        let h = Harness::new();
+        h.queue(&["a", "b"]).await;
+        h.music.next().await;
+        assert!(h.music.interrupt_for_wake().await);
+        h.music.pause().await;
+        h.music.restore_after_interruption().await;
+        assert_eq!(h.log(), vec!["play http://music.test/a", "pause", "pause"]);
+        assert!(h.music.state.lock().await.paused);
+    }
+
+    #[tokio::test]
+    async fn resume_continues_live_player_and_restarts_dead_one() {
+        let h = Harness::new();
+        h.queue(&["a"]).await;
+        h.music.next().await;
+        h.music.pause().await;
+        let resumed = h.music.resume().await;
+        assert_eq!(resumed["restarted_from_beginning"], false);
+
+        h.music.pause().await;
+        h.player_exits();
+        let resumed = h.music.resume().await;
+        assert_eq!(resumed["restarted_from_beginning"], true);
+        assert_eq!(
+            h.log(),
+            vec![
+                "play http://music.test/a",
+                "pause",
+                "resume",
+                "pause",
+                "play http://music.test/a",
+            ]
+        );
+        assert!(!h.music.state.lock().await.paused);
+    }
+
+    #[tokio::test]
+    async fn auto_advance_walks_the_queue_then_goes_idle() {
+        let h = Harness::new();
+        h.queue(&["a", "b"]).await;
+        h.music.next().await;
+
+        // Still playing, or too fresh to probe: nothing happens.
+        h.music.auto_advance_tick().await;
+        h.player_exits();
+        h.music.auto_advance_tick().await;
+        assert_eq!(h.current().await.as_deref(), Some("a"));
+
+        h.age_current_track().await;
+        h.music.auto_advance_tick().await;
+        assert_eq!(h.current().await.as_deref(), Some("b"));
+
+        h.player_exits();
+        h.age_current_track().await;
+        h.music.auto_advance_tick().await;
+        assert_eq!(h.current().await, None);
+        assert_eq!(h.music.state.lock().await.history.len(), 2);
+        assert_eq!(
+            h.log(),
+            vec!["play http://music.test/a", "play http://music.test/b"]
+        );
+
+        // "Previous" still works after the queue finished.
+        assert_eq!(h.music.previous().await["playing"], true);
+        assert_eq!(h.current().await.as_deref(), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn auto_advance_leaves_paused_and_interrupted_music_alone() {
+        let h = Harness::new();
+        h.queue(&["a", "b"]).await;
+        h.music.next().await;
+        h.age_current_track().await;
+        h.player_exits();
+
+        h.music.state.lock().await.paused = true;
+        h.music.auto_advance_tick().await;
+        assert_eq!(h.current().await.as_deref(), Some("a"));
+
+        {
+            let mut state = h.music.state.lock().await;
+            state.paused = false;
+            state.interruption = Some(InterruptionAction::Duck);
+        }
+        h.music.auto_advance_tick().await;
+        assert_eq!(h.current().await.as_deref(), Some("a"));
+    }
 }
