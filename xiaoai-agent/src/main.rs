@@ -430,6 +430,13 @@ async fn run_session(
                 total_ms = t_turn_start.elapsed().as_millis() as u64,
                 "TURN_FASTPATH"
             );
+            if fp.action == "exit_silent" {
+                // "闭嘴 / 安静" while music plays asks for silence, so keep the
+                // music paused instead of resuming it when the dialog ends.
+                if state.music.pause().await["paused"] == true {
+                    info!("silent exit paused music");
+                }
+            }
             if fp.should_end {
                 speech.finish_dialog(turn_id).await?;
                 state.agent.reset_session(fp.action).await;
